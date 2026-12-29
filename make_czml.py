@@ -1,187 +1,267 @@
-import json, numpy, glob, os
-import pandas as pd
-import datetime
-import geopandas as gpd
-from scipy.spatial import cKDTree
+"""時刻表CSVと線路データ(geodata.gpkg)から、列車ごとのCZMLを生成する。
+
+Python標準ライブラリだけで動く。
+
+    python3 make_czml.py                          全列車を ../train-viewer/traindata に出力
+    python3 make_czml.py time_hayabusa_down_19781003   指定した列車だけ出力
+    python3 make_czml.py --out DIR --tolerance 20 出力先と、間引きで許容する位置のずれ(m)を指定
+"""
+import argparse
 import copy
+import csv
+import datetime
+import json
+import math
+import sqlite3
+import struct
+import sys
+from pathlib import Path
 
-def main():
-    rootFolderath = os.path.dirname(__file__)
+ROOT = Path(__file__).resolve().parent
+JST = datetime.timezone(datetime.timedelta(hours=9))
+STANDARD_TIME = datetime.datetime(1980, 4, 1, 12, 0, 0, tzinfo=JST)  # 24時間ループの開始時刻
+DAY = 86400
+EARTH_RADIUS = 6371008.8
+JOIN_LIMIT = 100  # 線路をつなぐとき、端どうしの離れをどこまで許すか(m)
+STATION_LIMIT = 1000  # 駅と線路がこれ以上(m)離れていたらエラーにする
 
-    trains = json.load(open(os.path.join(rootFolderath,"settings.json"), encoding="utf-8"))
-    for train in trains:
-        print("{0}の処理を開始します。".format(train["name"]))
-        ## ==============初期設定==============
-        # GISデータの読み込み
-        geodata_path = os.path.join(rootFolderath, train["geodata_filename"])
 
-        # 駅リスト（駅名、位置情報）の読み込み
-        gdf_station = gpd.read_file(geodata_path, layer = train["station_layername"])
-        gdf_station = gdf_station[gdf_station["夜行列車停車駅"]==True]
+# ---------- GISデータの読み込み ----------
+def parse_geometry(blob):
+    """GeoPackageのジオメトリを座標のリストに変換する(Point / LineString / Multi*)。"""
+    envelope = {0: 0, 1: 32, 2: 48, 3: 48, 4: 64}[(blob[3] >> 1) & 7]
+    pos = 8 + envelope
 
-        # 時刻表情報の読み込み
-        timetablepath = os.path.join(rootFolderath, r"timetable",train["timetable_filename"])
-        df_time = pd.read_csv(timetablepath, encoding="utf8")
-        
-        # 列車の軌跡情報の読み込み
-        df_trajlist = gpd.read_file(geodata_path, layer = train["trajectory_layername"])
-        g = df_trajlist[df_trajlist["name"]==train["trajectory_name"]]
-        if len(g) != 1:
-            print("  --ERROR: trajectory_nameがないか、同じ軌跡が複数あります。")
+    def read():
+        nonlocal pos
+        endian = "<" if blob[pos] else ">"
+        code = struct.unpack_from(endian + "I", blob, pos + 1)[0]
+        pos += 5
+        dim = {0: 2, 1: 3, 2: 3, 3: 4}[code // 1000]
+        kind = code % 1000
+
+        def points(n):
+            nonlocal pos
+            v = struct.unpack_from("%s%dd" % (endian, n * dim), blob, pos)
+            pos += 8 * n * dim
+            return [v[i:i + 2] for i in range(0, len(v), dim)]
+
+        if kind == 1:
+            return points(1)[0]
+        count = struct.unpack_from(endian + "I", blob, pos)[0]
+        pos += 4
+        return points(count) if kind == 2 else [read() for _ in range(count)]
+
+    return read()
+
+
+def meters(a, b):
+    """2点(経度, 緯度)間の距離(m)。"""
+    lon1, lat1, lon2, lat2 = map(math.radians, (*a, *b))
+    h = (math.sin((lat2 - lat1) / 2) ** 2
+         + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2)
+    return 2 * EARTH_RADIUS * math.asin(math.sqrt(h))
+
+
+class GeoData:
+    def __init__(self, path):
+        self.db = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+        self.tracks = {}
+        self.stations = {}
+
+    def line(self, layer, name):
+        """軌跡1本の座標を返す。"""
+        rows = self.db.execute('SELECT geom FROM "%s" WHERE name = ?' % layer, (name,)).fetchall()
+        if len(rows) != 1:
+            raise ValueError("軌跡 %s が%d件あります（1件だけ必要）" % (name, len(rows)))
+        lines = parse_geometry(rows[0][0])
+        if len(lines) != 1:
+            raise ValueError("軌跡 %s が複数の線に分かれています" % name)
+        return lines[0]
+
+    def track(self, layer, names):
+        """軌跡の座標と、始点からの累積距離(m)を返す。名前がリストなら、端どうしをつないで1本にする。"""
+        names = (names,) if isinstance(names, str) else tuple(names)
+        if (layer, names) not in self.tracks:
+            coords = self.line(layer, names[0])
+            for name in names[1:]:
+                other = self.line(layer, name)
+                gap, coords, other = min(
+                    ((meters(a[-1], b[0]), a, b) for a in (coords, coords[::-1]) for b in (other, other[::-1])),
+                    key=lambda x: x[0])
+                if gap > JOIN_LIMIT:
+                    raise ValueError("軌跡 %s の端が%.0fm離れていてつながりません" % (name, gap))
+                coords = coords + (other[1:] if gap == 0 else other)
+            dist = [0.0]
+            for a, b in zip(coords, coords[1:]):
+                dist.append(dist[-1] + meters(a, b))
+            self.tracks[layer, names] = coords, dist
+        return self.tracks[layer, names]
+
+    def station(self, layer, name):
+        """駅の候補座標を返す。"""
+        if layer not in self.stations:
+            found = {}
+            query = 'SELECT "旧駅名", geom FROM "%s" WHERE "夜行列車停車駅" = 1' % layer
+            for station, geom in self.db.execute(query):
+                found.setdefault(station, []).append(parse_geometry(geom))
+            self.stations[layer] = found
+        return self.stations[layer].get(name, [])
+
+
+# ---------- 時刻表 ----------
+def read_timetable(path):
+    """[(駅名, 基準時刻からの秒数)] を返す。始発が最初の24時間に入るように日付をずらす。"""
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rows = [(r["駅名"], datetime.datetime.strptime(r["時刻"], "%Y/%m/%d %H:%M").replace(tzinfo=JST))
+                for r in csv.DictReader(f) if r["駅名"]]
+    shift = min((t - STANDARD_TIME).days for _, t in rows) * DAY
+    stops = [(name, (t - STANDARD_TIME).total_seconds() - shift) for name, t in rows]
+    for (a, ta), (b, tb) in zip(stops, stops[1:]):
+        if tb < ta:
+            raise ValueError("時刻が前後しています: %s → %s" % (a, b))
+        if a == b and tb - ta > 3 * 3600:
+            print("  注意: %s に%.1f時間停車しています" % (a, (tb - ta) / 3600))
+    return stops
+
+
+# ---------- 列車の位置 ----------
+def nearest_node(coords, candidates):
+    """駅の候補に最も近い軌跡の点番号と、その距離(m)を返す。"""
+    best = None
+    for lon, lat in candidates:
+        k = math.cos(math.radians(lat))
+        i = min(range(len(coords)),
+                key=lambda n: ((coords[n][0] - lon) * k) ** 2 + (coords[n][1] - lat) ** 2)
+        d = meters(coords[i], (lon, lat))
+        if best is None or d < best[1]:
+            best = i, d
+    return best
+
+
+def simplify(samples, tolerance):
+    """同じ時刻での位置のずれが tolerance(m) 以内に収まるように点を間引く。両端は必ず残す。"""
+    if tolerance <= 0 or len(samples) < 3:
+        return samples
+    ky = math.radians(1) * EARTH_RADIUS
+    kx = ky * math.cos(math.radians(samples[0][2]))
+    keep, stack = {0, len(samples) - 1}, [(0, len(samples) - 1)]
+    while stack:
+        a, b = stack.pop()
+        (ta, xa, ya), (tb, xb, yb) = samples[a], samples[b]
+        worst, at = tolerance, None
+        for i in range(a + 1, b):
+            t, x, y = samples[i]
+            f = (t - ta) / (tb - ta)
+            e = math.hypot((x - xa - (xb - xa) * f) * kx, (y - ya - (yb - ya) * f) * ky)
+            if e > worst:
+                worst, at = e, i
+        if at is not None:
+            keep.add(at)
+            stack += [(a, at), (at, b)]
+    return [samples[i] for i in sorted(keep)]
+
+
+def make_samples(stops, coords, dist, find_station, tolerance):
+    """[(秒数, 経度, 緯度)] を時刻順に返す。駅間は一定の速さで走るものとする。"""
+    nodes = []
+    for name, _ in stops:
+        candidates = find_station(name)
+        if not candidates:
+            raise ValueError("駅一覧に %s がありません" % name)
+        node, off = nearest_node(coords, candidates)
+        if off > STATION_LIMIT:
+            raise ValueError("%s が線路から%.0fm離れています" % (name, off))
+        nodes.append(node)
+
+    moves = [b - a for a, b in zip(nodes, nodes[1:]) if a != b]
+    if min(moves) < 0 < max(moves):
+        raise ValueError("駅の順番が線路の順番と合っていません")
+
+    result = []
+    for (a, ta), (b, tb) in zip(zip(nodes, (t for _, t in stops)), zip(nodes[1:], (t for _, t in stops[1:]))):
+        if ta == tb:
+            if a != b:
+                raise ValueError("移動時間が0分の区間があります")
             continue
-        if len(g.iloc[0].geometry.geoms) != 1:
-            print("  --ERROR: １つのジオメトリにポリゴンが複数あります。１つだけにしてください。")
-            continue
-
-        # 軌跡をラインからポイントに変換し、距離を追加
-        p = g.iloc[0].geometry.geoms[0].coords
-        X, Y, Z = [x for x, y, z in p], [y for x, y, z in p], [z for x, y, z in p]
-        gdf_traj = gpd.GeoDataFrame({"X" : X, "Y" : Y, "Z" : Z}, geometry=gpd.points_from_xy(X, Y, Z), crs=df_trajlist.crs)
-        distance, n, pre_p = 0, 0, (0, 0, 0)
-        for index, row in gdf_traj.iterrows():
-            if n == 0:
-                gdf_traj.at[index, "distance"] = distance
-            else:
-                distance += pre_p.distance(row["geometry"]) * 1000
-                gdf_traj.at[index, "distance"] = distance
-            n += 1
-            pre_p = row["geometry"]
-
-        # ベースとするCZMLファイルの内容
-        czml_base = json.load(open(os.path.join(rootFolderath,"czml_base.json"), encoding="utf-8"))
-
-        # CZMLフォルダのパス
-        outputFolderath = os.path.join(rootFolderath, r"czml")
-
-        # タイムゾーン設定
-        tzinfo = datetime.timezone(datetime.timedelta(hours=9))
-        standard_time = datetime.datetime(1980,4,1,12,00,00, tzinfo=tzinfo)
-
-        # 列車IDの設定
-        train_id = os.path.splitext(os.path.basename(timetablepath))[0]
-
-        ## ==============CZMLデータ作成処理==============
-        # 列車の移動情報を作成
-        txyz, start_time, end_time = getTXYZData(df_time, gdf_traj, gdf_station, standard_time)
-        
-        if txyz is None:
-            continue
-
-        # CZMLデータの内容を作成
-        base = getCZMLData(train_id, train["name"], "", txyz, standard_time, end_time, czml_base)
-        outputFileath = os.path.join(outputFolderath, "{0}.czml".format(train_id))
-
-        # CZMLファイルの作成
-        with open(outputFileath, 'w') as f:
-            json.dump(base, f, indent=4)
-
-    print("Complete !")
-
-
-def getCZMLData(id, name, description, txyz, standard_time, end_time, czml_base):
-    """CZMLデータを生成する。
-
-    Args:
-        id(str): 列車のID
-        name(str): 列車名
-        description(str): 列車の説明
-        txyz(list): 列車の軌跡をTXYZ形式で記述
-        standard_time(date): 基準時間
-        czml_base(obj): ベースとなるCZMLファイルの内容 
-
-    Returns:
-        list: CZMLファイルのJSON構造を持ったリスト型
-    """
-    meta = {"id": "document",
-            "name": "name",
-            "version": "1.0"}
-    result = [meta]
-
-    end_time.days
-    for i in range(end_time.days + 1):
-        t = standard_time - datetime.timedelta(days=i)
-        b = copy.deepcopy(czml_base)
-        b["id"] = id + str(i)
-        b["name"] = name
-        b["description"] = description
-        b["availability"] = "{0}/{1}".format(standard_time.isoformat(), (standard_time + datetime.timedelta(days=1)).isoformat())
-        b["position"]["cartographicDegrees"] = txyz
-        b["position"]["epoch"] = t.isoformat()
-        result.append(b)
+        if a == b:
+            leg = [(ta, *coords[a]), (tb, *coords[b])]
+        else:
+            step = 1 if b > a else -1
+            leg = [(ta + (tb - ta) * (dist[i] - dist[a]) / (dist[b] - dist[a]), *coords[i])
+                   for i in range(a, b + step, step)]
+        leg = simplify(leg, tolerance)
+        result += leg if not result else leg[1:]
     return result
 
 
-def getTXYZData(df_time, gdf_traj, gdf_st, standard_time):
-    """列車の時刻、X、Y、Z情報のリストを作成する。
-
-    Args:
-        df_time(pandas.DataFrame): 列車の時刻表
-        df_traj(pandas.DataFrame): 列車の運行軌跡
-        df_st(pandas.DataFrame): 停車駅リスト
-        standard_time(date): 基準時間
-
-    Returns:
-        list: 列車の時刻、X、Y、Z情報のリスト
-        timedelta: 列車の出発時刻
-        timedelta: 列車の終着時刻
-    """
-
-    # 列車の時刻表を読み込み、standard timeからの秒数、位置情報を取得する
-    df_time = df_time.set_index("時刻")
-    diff_day = min((pd.to_datetime(df_time.index).tz_localize('Asia/Tokyo') - standard_time).days)
-    df_time.index = pd.to_datetime(df_time.index).tz_localize('Asia/Tokyo') - standard_time - datetime.timedelta(days=diff_day)
-    start_time, end_time = min(df_time.index), max(df_time.index)
-
-    df_time["秒数"] = df_time.index.total_seconds()
-    gdf_time = df_time.merge(gdf_st, left_on = "駅名", right_on = "旧駅名", how = "left")
-
-    # 駅一覧にない駅名が時刻表にないか検査
-    if len(gdf_time[gdf_time["geometry"]==None]) > 0:
-        print("　　---次の駅名が駅一覧に見つかりませんでした。処理をスキップします。{0}".format(str(list(gdf_time[gdf_time["geometry"]==None]["駅名"]))))
-        return None, None, None
+# ---------- CZML ----------
+def pack(samples):
+    """CZML用に丸めて並べる。丸めた結果、時刻が進まない点は除く(停車駅の点は秒単位なので残る)。"""
+    out, last = [], None
+    for i, (t, lon, lat) in enumerate(samples):
+        t = round(t, 1)
+        if last is not None and t <= last:
+            continue
+        if i < len(samples) - 1 and not float(t).is_integer() and t >= samples[i + 1][0]:
+            continue
+        out += [int(t) if float(t).is_integer() else t, round(lon, 5), round(lat, 5), 0]
+        last = t
+    return out
 
 
-    # 時刻表の各駅に最も近い運行軌跡のノードを探索する
-    n_time = numpy.array(list(gdf_time.geometry.apply(lambda x: (x.x, x.y))))
-    n_traj = numpy.array(list(gdf_traj.geometry.apply(lambda x: (x.x, x.y))))
-    btree = cKDTree(n_traj)
-    dist, idx = btree.query(n_time, k=1)
-    gdf_nearest = gdf_traj.iloc[idx].drop(columns="geometry").reset_index(drop=True)
-
-    ## 運行軌跡ノードの累積距離から、時刻表に距離、駅間の平均速度を追記する
-    gdf_time2 = pd.concat([
-        gdf_time.reset_index(drop=True), 
-        gdf_nearest, 
-        pd.Series(gdf_nearest["distance"].diff(-1) / gdf_time["秒数"].diff(-1), name="speed"), 
-        pd.Series(gdf_nearest["distance"].diff(-1) * -1 , name="diff")
-        ], axis=1)
- 
-    # 駅間の平均速度から、運行軌跡の各ノードごとに通過時刻（秒数）を求める。
-    l = []
-    for i, row in gdf_time2.iterrows():
-        # 停車している場合
-        if row["diff"] == 0:
-            gdf_partTraj = gdf_traj[(gdf_traj["distance"] == row["distance"])].copy()
-            gdf_partTraj["time"] = row["秒数"]
-        else:
-            # 列車の方向と運行軌跡の方向が同じ場合
-            if row["diff"] > 0:
-                gdf_partTraj = gdf_traj[(gdf_traj["distance"] >= row["distance"]) & (gdf_traj["distance"] < row["distance"] + row["diff"])].copy()
-            # 列車の方向と運行軌跡の方向が逆の場合
-            else:
-                gdf_partTraj = gdf_traj[(gdf_traj["distance"] <= row["distance"]) & (gdf_traj["distance"] > row["distance"] + row["diff"])].copy()
-
-            gdf_partTraj["time"] = row["秒数"] + (gdf_partTraj["distance"] - row["distance"]) / row["speed"]
-        l.append(gdf_partTraj)
-
-    gdf_txyz = pd.concat(l)
-    df_out = gdf_txyz[["time", "X", "Y", "Z"]]
-
-    txyz = []
-    for set in df_out.values.tolist():
-        txyz.extend(set)
-
-    return txyz, start_time, end_time
+def make_czml(train_id, name, positions, base):
+    """24時間でループさせるため、日をまたぐ列車は1日ずつ早めた複製も作る。"""
+    window = "%s/%s" % (STANDARD_TIME.isoformat(), (STANDARD_TIME + datetime.timedelta(days=1)).isoformat())
+    result = [{"id": "document", "name": "name", "version": "1.0"}]
+    for i in range(int(positions[-4] // DAY) + 1):
+        entity = copy.deepcopy(base)
+        entity.update(id=train_id + str(i), name=name, description="", availability=window)
+        entity["position"] = {
+            "epoch": (STANDARD_TIME - datetime.timedelta(days=i)).isoformat(),
+            "cartographicDegrees": positions,
+        }
+        result.append(entity)
+    return result
 
 
-main()
+def main():
+    parser = argparse.ArgumentParser(description="時刻表と線路データからCZMLを生成する")
+    parser.add_argument("trains", nargs="*", help="列車ID（省略すると全列車）")
+    parser.add_argument("--out", type=Path, default=ROOT.parent / "train-viewer" / "traindata")
+    parser.add_argument("--tolerance", type=float, default=10, help="間引きで許容する位置のずれ(m)。0で間引かない")
+    args = parser.parse_args()
+
+    settings = {Path(t["timetable_filename"]).stem: t
+                for t in json.loads((ROOT / "settings.json").read_text(encoding="utf-8"))}
+    unknown = [t for t in args.trains if t not in settings]
+    if unknown:
+        parser.error("settings.json にない列車です: " + ", ".join(unknown))
+    base = json.loads((ROOT / "czml_base.json").read_text(encoding="utf-8"))
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    geodata, failed = {}, []
+    for train_id in args.trains or settings:
+        t = settings[train_id]
+        print("%s（%s）" % (t["name"], train_id))
+        try:
+            geo = geodata.setdefault(t["geodata_filename"], GeoData(ROOT / t["geodata_filename"]))
+            coords, dist = geo.track(t["trajectory_layername"], t["trajectory_name"])
+            stops = read_timetable(ROOT / "timetable" / t["timetable_filename"])
+            samples = make_samples(stops, coords, dist,
+                                   lambda name: geo.station(t["station_layername"], name), args.tolerance)
+            czml = make_czml(train_id, t["name"], pack(samples), base)
+        except (ValueError, OSError, sqlite3.Error) as error:
+            print("  エラー: %s" % error)
+            failed.append(train_id)
+            continue
+        text = json.dumps(czml, ensure_ascii=False, separators=(",", ":"))
+        (args.out / (train_id + ".czml")).write_text(text, encoding="utf-8")
+
+    if failed:
+        sys.exit("%d件を生成できませんでした: %s" % (len(failed), ", ".join(failed)))
+    print("完了")
+
+
+if __name__ == "__main__":
+    main()

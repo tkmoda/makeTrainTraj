@@ -68,7 +68,7 @@
         "geodata_filename" : "geodata.gpkg",
         "station_layername" : "station",
         "trajectory_layername" : "trajectory",
-        "trajectory_name" : "sakura-sasebo",
+        "trajectory_name" : ["sakura", "sakura-sasebo"],
         "timetable_filename" : "time_akatuki3-sasebo_down_1980spring.csv"
     },
     {
@@ -76,7 +76,7 @@
         "geodata_filename" : "geodata.gpkg",
         "station_layername" : "station",
         "trajectory_layername" : "trajectory",
-        "trajectory_name" : "sakura-nagasaki",
+        "trajectory_name" : ["sakura", "sakura-nagasaki"],
         "timetable_filename" : "time_akatuki3-nagasaki_down_1980spring.csv"
     },
     {
