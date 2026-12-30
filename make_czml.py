@@ -229,7 +229,7 @@ def main():
     parser = argparse.ArgumentParser(description="時刻表と線路データからCZMLを生成する")
     parser.add_argument("trains", nargs="*", help="列車ID（省略すると全列車）")
     parser.add_argument("--out", type=Path, default=ROOT.parent / "train-viewer" / "traindata")
-    parser.add_argument("--tolerance", type=float, default=10, help="間引きで許容する位置のずれ(m)。0で間引かない")
+    parser.add_argument("--tolerance", type=float, default=2, help="間引きで許容する位置のずれ(m)。0で間引かない")
     args = parser.parse_args()
 
     settings = {Path(t["timetable_filename"]).stem: t

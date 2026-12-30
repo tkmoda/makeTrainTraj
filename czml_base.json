@@ -4,9 +4,9 @@
     "description": "description",
     "availability": "1978-10-03T03:00:00+09:00/1978-10-04T03:00:00+09:00",
     "model": {
-        "gltf": "Abstract_train.glb",
-        "scale": 10.0,
-        "minimumPixelSize": 0.1
+        "gltf": "EF66_35.glb",
+        "scale": 1.0,
+        "minimumPixelSize": 64
     },
     "position": {
         "epoch": "1978-10-03T00:00:00+09:00",
