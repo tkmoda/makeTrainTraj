@@ -125,6 +125,28 @@ def read_timetable(path):
     return stops
 
 
+def summarize_stops(stops):
+    """画面に出す時刻表 [[駅名, 着(秒), 発(秒)]] を作る。同じ駅が続く行は着と発にまとめる。
+
+    時刻が1つだけの駅は、終着なら着、それ以外は発とする。
+    """
+    groups = []
+    for name, t in stops:
+        if groups and groups[-1][0] == name:
+            groups[-1][1].append(int(t))
+        else:
+            groups.append((name, [int(t)]))
+    result = []
+    for i, (name, times) in enumerate(groups):
+        if len(times) > 1:
+            result.append([name, times[0], times[-1]])
+        elif i == len(groups) - 1:
+            result.append([name, times[0], None])
+        else:
+            result.append([name, None, times[0]])
+    return result
+
+
 # ---------- 列車の位置 ----------
 def nearest_node(coords, candidates):
     """駅の候補に最も近い軌跡の点番号と、その距離(m)を返す。"""
@@ -257,6 +279,12 @@ def main():
             continue
         text = json.dumps(czml, ensure_ascii=False, separators=(",", ":"))
         (args.out / (train_id + ".czml")).write_text(text, encoding="utf-8")
+
+    # 停車駅と時刻の一覧は、指定した列車にかかわらず全列車分を書き出す
+    timetables = {train_id: summarize_stops(read_timetable(ROOT / "timetable" / t["timetable_filename"]))
+                  for train_id, t in settings.items()}
+    (args.out / "timetables.json").write_text(
+        json.dumps(timetables, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
     if failed:
         sys.exit("%d件を生成できませんでした: %s" % (len(failed), ", ".join(failed)))
